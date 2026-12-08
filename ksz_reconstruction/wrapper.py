@@ -1,3 +1,6 @@
+# Vendored from py21cmFAST (https://github.com/21cmfast/21cmFAST),
+# MIT License, copyright the 21cmFAST authors. Not covered by this
+# repository's LICENSE.
 """
 The main wrapper for the underlying 21cmFAST C-code.
 
