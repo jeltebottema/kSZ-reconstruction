@@ -16,7 +16,7 @@ import gc
 from matplotlib.lines import Line2D
 
 # ksz_core is the single source of truth for cosmology (Limber unit convention).
-# Paper-code wrappers below preserve the old signatures but delegate to ksz_core.
+# The cosmology helpers below delegate to ksz_core.
 from ksz_core.cosmology import (
     Constants as _KSZ_Constants,
     chi_mpch as _ksz_chi_mpch,
@@ -59,13 +59,24 @@ LOS_CROP = slice(30, 570)  # Exclude boundary slices along line of sight
 #     CAVEAT: The amplitude is arbitrary (depends on T_ref choice).
 #     The CORRELATION COEFFICIENT is the robust metric here.
 #
-# KEY INSIGHT: The linear continuity equation v(k) = -i aHf k/k² × δ(k)
+# The linear continuity relation v(k) = i aHf k/k² δ(k)
 # gives v ∝ input_field. Different normalizations change the AMPLITUDE
 # of the reconstructed velocity but NOT its MORPHOLOGY (correlation).
 # Therefore, Pearson r is the primary robust metric for comparison.
 # ============================================================================
 
 T_REF_MK = 10.0  # Reference temperature for fixed-scale normalization [mK]
+
+# Redshift-space distortions in δT_b. The paper neglects them (Section 3.1.1),
+# so the paper figures use INCLUDE_RSD = False. An earlier version used
+# H/(H + dv/dr), without the (1+z) of the proper velocity gradient, which
+# changed r by at most 0.02 relative to no RSD.
+INCLUDE_RSD = False
+MAX_DVDR = 0.2  # cap on |(1+z) dv/dr| / H, as in 21cmFAST
+
+# Helium is singly ionized during the EoR: n_e,0 ∝ (1 - 3 Y_He / 4)
+Y_HE = 0.24
+NE_HELIUM_FACTOR = 1.0 - 3.0 * Y_HE / 4.0
 
 # Get the absolute path to the project root directory
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +90,19 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # ============================================================================
 # UTILITY FUNCTIONS
 # ============================================================================
+
+def rsd_factor(vz, z, n=600):
+    """Redshift-space factor H / (H + (1+z) dv_z/dr) of δT_b.
+
+    vz is the proper peculiar velocity [km/s] on a comoving grid, so the
+    proper gradient is (1+z) dv_z/dr. The gradient is capped at MAX_DVDR·H.
+    """
+    dr = BOX_MPC_OVER_H / n / LITTLEH  # comoving Mpc per cell
+    grad = (1.0 + z) * np.gradient(vz, dr, axis=2)
+    Hz = 100.0 * LITTLEH * np.sqrt(0.27 * (1 + z)**3 + 0.73)  # km/s/Mpc
+    grad = np.clip(grad, -MAX_DVDR * Hz, MAX_DVDR * Hz)
+    return (Hz / (Hz + grad)).astype(np.float32)
+
 
 def safe_real(arr):
     """Safely extract real part and handle precision."""
@@ -109,8 +133,7 @@ def k_to_ell(k, z, littleh=0.7):
     """Convert k [h/Mpc] to multipole ℓ via the Limber identity ℓ = k · χ.
 
     Delegates to ksz_core.cosmology.k_to_ell, which enforces consistent units
-    (k in h/Mpc, χ in Mpc/h). The old local implementation here used χ in Mpc
-    and was missing a factor of h — see outputs/2026-05-22 daily log.
+    (k in h/Mpc, χ in Mpc/h).
     """
     if littleh == 0.7:
         c = _PAPER_COSMO
@@ -171,9 +194,9 @@ def compute_dtau_dz(z, n_e_factor=1.0, H0=70.0, Omega_b=0.044, Omega_m=0.27, Y_H
     # Mean baryon density today [g/cm^3]
     rho_b_0 = Omega_b * rho_crit_0
     
-    # Mean electron density today (assuming fully ionized H + He)
-    # n_e = n_H + 2*n_He = ρ_b/m_p * (X_H + Y_He/2) = ρ_b/m_p * (1 - Y_He/2)
-    n_e_0 = rho_b_0 / m_p * (1.0 - Y_He / 2.0)  # cm^-3
+    # Mean electron density today, H ionized and He singly ionized (EoR):
+    # n_e = n_H + n_He = ρ_b/m_p * (1 - 3 Y_He / 4)
+    n_e_0 = rho_b_0 / m_p * (1.0 - 3.0 * Y_He / 4.0)  # cm^-3
     
     # Mean electron density at redshift z (scales as (1+z)^3)
     n_e_z = n_e_0 * (1.0 + z)**3 * n_e_factor  # cm^-3
@@ -183,7 +206,7 @@ def compute_dtau_dz(z, n_e_factor=1.0, H0=70.0, Omega_b=0.044, Omega_m=0.27, Y_H
     H_z_cgs = H0_cgs * E_z  # s^-1
     
     # dτ/dz = c * σ_T * n_e / H(z) / (1+z)
-    # Units: [cm/s] * [cm^2] * [cm^-3] / [s^-1] = dimensionless ✓
+    # Units: [cm/s] * [cm^2] * [cm^-3] / [s^-1] = dimensionless
     dtau_dz = c_cgs * sigma_T * n_e_z / H_z_cgs / (1.0 + z)
     
     return dtau_dz
@@ -288,7 +311,7 @@ def read_vel(z, den, filename, n_cell=600, box=500.0, nc=13824, hlittle=0.7, end
 
     return vx, vy, vz
 
-def reconstruct_velocities(z, n=600, data_dir=DATA_DIR, include_velocity_term=True,
+def reconstruct_velocities(z, n=600, data_dir=DATA_DIR, include_velocity_term=INCLUDE_RSD,
                            T_ref_mK=T_REF_MK):
     """Load data and reconstruct velocities for a single redshift.
     
@@ -308,7 +331,8 @@ def reconstruct_velocities(z, n=600, data_dir=DATA_DIR, include_velocity_term=Tr
     data_dir : str
         Data directory path
     include_velocity_term : bool
-        If True, include H/(dv/dr + H) velocity gradient term in tracer field
+        If True, multiply the tracer by the RSD factor (rsd_factor).
+        Default INCLUDE_RSD (False for the paper).
     T_ref_mK : float
         Reference temperature for fixed-scale normalization [mK]
     
@@ -340,24 +364,9 @@ def reconstruct_velocities(z, n=600, data_dir=DATA_DIR, include_velocity_term=Tr
     mean_den = den.mean(dtype=np.float64).astype(np.float32)
     delta = (den / mean_den).astype(np.float32, copy=False)
     
-    # Compute velocity gradient term if requested
-    # δTb ∝ xHI × (1 + δ) × H / (dv_r/dr + H)
-    # where H is the Hubble parameter and dv_r/dr is the LOS velocity gradient
+    # Redshift-space distortion term, off for the paper (INCLUDE_RSD)
     if include_velocity_term:
-        box_mpc_over_h = 500.0  # Box size in Mpc/h
-        dz_cell = box_mpc_over_h / n / LITTLEH  # Cell size in Mpc (physical units)
-        # vz is in km/s (already converted above)
-        dvdz = np.gradient(vz, dz_cell, axis=2).astype(np.float32)  # km/s/Mpc
-        
-        # Hubble parameter at z: H(z) = H0 * E(z)
-        H0 = 100.0 * LITTLEH  # km/s/Mpc
-        omega_m0 = 0.27
-        omega_l0 = 0.73
-        Hz = H0 * np.sqrt(omega_m0 * (1 + z)**3 + omega_l0)  # km/s/Mpc
-        
-        # Velocity factor: H / (dv_r/dr + H)
-        velocity_factor = Hz / (dvdz + Hz)
-        tracer_field_raw = delta * xhi * velocity_factor.astype(np.float32)
+        tracer_field_raw = delta * xhi * rsd_factor(vz, z, n)
     else:
         tracer_field_raw = delta * xhi
     
@@ -396,7 +405,7 @@ def reconstruct_velocities(z, n=600, data_dir=DATA_DIR, include_velocity_term=Tr
     # Also keep the old normalization by mean xHI for backward compatibility
     mean_xHI = xhi.mean()
     if include_velocity_term:
-        tracer_field_norm = delta * xhi * velocity_factor.astype(np.float32) / mean_xHI
+        tracer_field_norm = tracer_field_raw / mean_xHI
     else:
         tracer_field_norm = delta * xhi / mean_xHI
     tracer_field_norm = tracer_field_norm - tracer_field_norm.mean()
@@ -574,9 +583,8 @@ def compute_ksz_maps(vz, xhi, den, z=None, physical_norm=False, use_optical_dept
             rho_crit_0 = 3 * H0_cgs**2 / (8 * np.pi * G_cgs)  # g/cm^3
             rho_b_0 = Omega_b * rho_crit_0  # g/cm^3
             
-            # Mean electron density today (assuming fully ionized H + He)
-            # n_e = n_H + 2*n_He = ρ_b/m_p * (1 - Y_He/2)
-            n_e_0 = rho_b_0 / m_p * (1.0 - Y_He / 2.0)  # cm^-3
+            # Mean electron density today, H ionized and He singly ionized
+            n_e_0 = rho_b_0 / m_p * NE_HELIUM_FACTOR  # cm^-3
             
             # Mean electron density at redshift z
             n_e_mean = n_e_0 * (1.0 + z)**3  # cm^-3
@@ -638,6 +646,27 @@ def compute_fourier_correlation_coefficient(field1, field2, boxlength, bins=FOUR
     
     return k_centers, r_k
 
+
+
+def compute_power_spectrum_2d(field, boxlength, bins=FOURIER_BINS):
+    """Binned 2D power spectrum on the k bins of compute_fourier_correlation_coefficient.
+
+    Arbitrary normalization (same for every map of the same size), so use it
+    for ratios such as P/P_max.
+    """
+    f = field - np.mean(field)
+    power = np.abs(np.fft.rfft2(f))**2
+    ny, nx = field.shape
+    kx = 2.0 * np.pi * np.fft.fftfreq(ny, d=boxlength[1] / nx)
+    ky = 2.0 * np.pi * np.fft.rfftfreq(nx, d=boxlength[0] / ny)
+    k_mag = np.sqrt(kx[:, None]**2 + ky[None, :]**2)
+    k_bins = np.linspace(2.0 * np.pi / max(boxlength), k_mag.max(), bins + 1)
+    P = np.full(bins, np.nan)
+    for i in range(bins):
+        mask = (k_mag >= k_bins[i]) & (k_mag < k_bins[i + 1])
+        if np.any(mask):
+            P[i] = power[mask].mean()
+    return 0.5 * (k_bins[:-1] + k_bins[1:]), P
 
 def compute_fourier_correlation_coefficient_3d(field1, field2, boxlength, bins=FOURIER_BINS):
     """Compute Fourier-space correlation coefficient r(k) for 3D fields.
@@ -1041,9 +1070,8 @@ def plot_velocity_correlation_combined(results, output_dir=OUTPUT_DIR):
     print("="*80)
     
     neutral_fractions = np.array([r['mean_xHI'] for r in results])
-    # Negate to show correlation without the minus sign on reconstruction
-    r_3d_values = -np.array([r['r_3d'] for r in results])
-    r_2d_values = -np.array([r['r_2d'] for r in results])
+    r_3d_values = np.array([r['r_3d'] for r in results])
+    r_2d_values = np.array([r['r_2d'] for r in results])
     redshifts = np.array([r['z'] for r in results])
     
     # Select 4 redshifts based on target neutral fractions for right panel
@@ -1100,12 +1128,12 @@ def plot_velocity_correlation_combined(results, output_dir=OUTPUT_DIR):
         
         # 3D Fourier correlation (dashed line)
         k_mask_3d = result['k_values_vel_3d'] <= 1.0
-        ax.plot(result['k_values_vel_3d'][k_mask_3d], -result['r_k_vel_3d'][k_mask_3d],
+        ax.plot(result['k_values_vel_3d'][k_mask_3d], result['r_k_vel_3d'][k_mask_3d],
                 color=color, linewidth=2.0, linestyle='--', alpha=0.8)
         
         # 2D Fourier correlation (solid line)
         k_mask_2d = result['k_values_vel_2d'] <= 1.0
-        ax.plot(result['k_values_vel_2d'][k_mask_2d], -result['r_k_vel_2d'][k_mask_2d],
+        ax.plot(result['k_values_vel_2d'][k_mask_2d], result['r_k_vel_2d'][k_mask_2d],
                 color=color, linewidth=2.0, linestyle='-',
                 label=f"z={result['z']:.2f}, $x_{{HI}}$={result['mean_xHI']:.2f}")
     
@@ -1150,8 +1178,8 @@ def plot_velocity_correlation_jk(results, output_dir=OUTPUT_DIR):
     print("=" * 80)
 
     neutral_fractions = np.array([r['mean_xHI'] for r in results])
-    r_3d_values = -np.array([r['r_3d'] for r in results])
-    r_2d_values = -np.array([r['r_2d'] for r in results])
+    r_3d_values = np.array([r['r_3d'] for r in results])
+    r_2d_values = np.array([r['r_2d'] for r in results])
     r_3d_sigma = np.array([r.get('r_3d_jk_sigma', np.nan) for r in results])
     r_2d_sigma = np.array([r.get('r_2d_jk_sigma', np.nan) for r in results])
     redshifts = np.array([r['z'] for r in results])
@@ -1208,7 +1236,7 @@ def plot_velocity_correlation_jk(results, output_dir=OUTPUT_DIR):
     for result in selected_results:
         color = cmap(norm(result['z']))
         k3d = result['k_values_vel_3d']
-        r3d = -result['r_k_vel_3d']
+        r3d = result['r_k_vel_3d']
         s3d = result.get('r_k_vel_3d_jk_sigma', np.zeros_like(r3d))
         m3d = (k3d <= 1.0) & np.isfinite(r3d)
         ax.fill_between(k3d[m3d], (r3d - s3d)[m3d], (r3d + s3d)[m3d],
@@ -1217,7 +1245,7 @@ def plot_velocity_correlation_jk(results, output_dir=OUTPUT_DIR):
                 alpha=0.85)
 
         k2d = result['k_values_vel_2d']
-        r2d = -result['r_k_vel_2d']
+        r2d = result['r_k_vel_2d']
         s2d = result.get('r_k_vel_2d_jk_sigma', np.zeros_like(r2d))
         m2d = (k2d <= 1.0) & np.isfinite(r2d)
         ax.fill_between(k2d[m2d], (r2d - s2d)[m2d], (r2d + s2d)[m2d],
@@ -1511,7 +1539,7 @@ def plot_velocity_and_ksz_comparison(z1=6.2, z2=7.5, output_dir=OUTPUT_DIR):
     sample_size = 30000
     np.random.seed(42)
     
-    for col, data in enumerate([data1, data2]):
+    for row, data in enumerate([data1, data2]):
         z = data['z']
         mean_xHI = data['mean_xHI']
         
@@ -1519,7 +1547,7 @@ def plot_velocity_and_ksz_comparison(z1=6.2, z2=7.5, output_dir=OUTPUT_DIR):
         idx = np.random.choice(n_pts, min(sample_size, n_pts), replace=False)
         
         # Top row: 3D velocity comparison (δ, -δTb, and -δTb/<xHI> overlaid)
-        ax = axes[0, col]
+        ax = axes[row, 0]
         ax.scatter(data['vz_rec_flat'][idx], data['vz_flat'][idx], alpha=0.3, s=1, c='blue',
                    label=r'$\delta$: r = ' + f'{data["r_vel_delta"]:.3f}')
         ax.scatter(data['vz_recx_flat'][idx], data['vz_flat'][idx], alpha=0.3, s=1, c='orange',
@@ -1541,7 +1569,7 @@ def plot_velocity_and_ksz_comparison(z1=6.2, z2=7.5, output_dir=OUTPUT_DIR):
         ax.grid(True, alpha=0.3)
         
         # Bottom row: kSZ comparison (δ, -δTb, and -δTb/<xHI> overlaid)
-        ax = axes[1, col]
+        ax = axes[row, 1]
         ax.scatter(data['ksz_rec_delta'][idx], data['ksz_sim'][idx], alpha=0.3, s=1, c='blue',
                    label=r'$\delta$: r = ' + f'{data["r_ksz_delta"]:.3f}')
         ax.scatter(data['ksz_rec_tb'][idx], data['ksz_sim'][idx], alpha=0.3, s=1, c='orange',
@@ -1684,22 +1712,103 @@ def plot_velocity_term_comparison(z, output_dir=OUTPUT_DIR):
             'rmse_with_v': rmse_with_v, 'rmse_no_v': rmse_no_v}
 
 
-def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
-    """Create 6-panel figure (3 rows × 2 redshifts).
+def _load_velocity_and_ksz_data(z):
+    """Load reconstruction velocities + true/rec kSZ maps at redshift z.
 
-    Row 1: 3D velocity scatter (reconstructed vs true v_z, voxel-by-voxel)
-    Row 2: 2D projected velocity scatter (LOS-summed v_z)
-    Row 3: 2D kSZ scatter (true vs reconstructed kSZ pixel-by-pixel)
-           — added 2026-05-25 per Saleem's request
+    Shared loader for plot_velocity_scatter_comparison (Figure 2) and
+    plot_ksz_scatter_comparison (the kSZ-only two-method overlay).
+
+    Returns a dict with both 3D and 2D velocity arrays plus three 2D kSZ
+    arrays (true, v_21-based, δ-based). All boundary-cropped consistently.
+    """
+    # v_21 (paper Eq. 15) is stored under the old 'recx' keys for the plots
+    (den, xhi, vx, vy, vz, vx_rec, vy_rec, vz_rec,
+     _, _, _, _, _, _, vz_recx, _) = reconstruct_velocities(z)
+
+    # Crop to central region
+    den_c = den[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+    xhi = xhi[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+    vz = vz[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+    vz_recx = vz_recx[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+    vz_rec = vz_rec[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+
+    mean_xHI = xhi.mean()
+
+    # kSZ maps: true, from v_21 (paper Eq. 15), and from the true density.
+    ksz_true_2d_map      = compute_ksz_maps(vz,        xhi, den_c, z=z,
+                                            physical_norm=PHYSICAL_NORM)
+    ksz_rec_dTb_2d_map   = compute_ksz_maps(vz_recx,  xhi, den_c, z=z,
+                                            physical_norm=PHYSICAL_NORM)
+    ksz_rec_delta_2d_map = compute_ksz_maps(vz_rec,    xhi, den_c, z=z,
+                                            physical_norm=PHYSICAL_NORM)
+
+    # Exclude boundaries for 3D data (10 cells on each side along LOS)
+    boundary = 10
+    vz_crop = vz[:, :, boundary:-boundary]
+    vz_rec_crop = vz_rec[:, :, boundary:-boundary]
+    vz_recx_crop = vz_recx[:, :, boundary:-boundary]  # v_21
+
+    # 3D data (flatten)
+    vz_3d = vz_crop.flatten()
+    vz_rec_3d = vz_rec_crop.flatten()
+    vz_recx_3d = vz_recx_crop.flatten()
+
+    # METHOD 1: project raw fields (LOS mean, km/s), shift mean.
+    vz_2d_map = np.mean(vz, axis=2)
+    vz_rec_2d_map = np.mean(vz_rec, axis=2)
+    vz_recx_2d_map = np.mean(vz_recx, axis=2)
+    vz_2d = vz_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+    vz_rec_2d = vz_rec_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+    vz_recx_2d = vz_recx_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+
+    # METHOD 2: pre-normalise δTb in 3D before projection.
+    std_vz = np.std(vz_crop)
+    std_recx = np.std(vz_recx_crop)
+    scale_factor = (std_vz / std_recx) if std_recx > 0 else 1.0
+    vz_recx_prenorm_full = vz_recx * scale_factor
+    vz_recx_prenorm_2d_map = np.mean(vz_recx_prenorm_full, axis=2)
+    vz_recx_prenorm_2d = vz_recx_prenorm_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+
+    # kSZ scatter inputs (boundary-cropped to match)
+    ksz_true_2d      = ksz_true_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+    ksz_rec_dTb_2d   = ksz_rec_dTb_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+    ksz_rec_delta_2d = ksz_rec_delta_2d_map[boundary:-boundary, boundary:-boundary].flatten()
+
+    del (den, den_c, xhi, vz, vz_recx, vz_rec, ksz_true_2d_map,
+         ksz_rec_dTb_2d_map, ksz_rec_delta_2d_map)
+    gc.collect()
+
+    return {
+        'mean_xHI': mean_xHI, 'z': z,
+        'vz_3d': vz_3d, 'vz_rec_3d': vz_rec_3d, 'vz_recx_3d': vz_recx_3d,
+        'vz_2d': vz_2d, 'vz_rec_2d': vz_rec_2d, 'vz_recx_2d': vz_recx_2d,
+        'vz_recx_prenorm_2d': vz_recx_prenorm_2d,
+        'scale_factor': scale_factor,
+        'ksz_true_2d': ksz_true_2d,
+        'ksz_rec_dTb_2d': ksz_rec_dTb_2d,
+        'ksz_rec_delta_2d': ksz_rec_delta_2d,
+    }
+
+
+def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
+    """Create 6-panel figure (2 redshifts × 3 observables).
+
+    Rows = redshifts (top = z1, bottom = z2).
+    Cols = 3D velocity, 2D projected velocity, 2D kSZ.
+
+    Each row reads as one redshift's complete reconstruction story:
+        3D voxel → 2D LOS-projection → kSZ observable.
+    Each column reads as that-observable across reionisation stages.
 
     NORMALIZATION:
     -------------
-    Velocity panels (rows 1-2): only shift the mean (intercept) to align the
-    data, NOT the slope. Preserves true amplitude. δTb-based reconstruction
-    can additionally be pre-normalized (std-matched to true vz) before projection.
+    Velocity columns (0-1): only shift the mean (intercept) to align the data,
+    NOT the slope. Preserves true amplitude. δTb-based reconstruction can
+    additionally be pre-normalized (std-matched to true vz) before projection.
 
-    kSZ panel (row 3): kSZ maps already encode the v×x_e×(1+δ) physics, so
-    no separate normalization — just raw scatter.
+    kSZ column (2): kSZ maps already encode v×x_e×(1+δ) physics, so no
+    separate normalization — raw scatter of the paper-relevant Δ_21
+    reconstruction (compute_ksz_maps(vz_recx, ...)) vs true.
     """
     print("\n" + "="*80)
     print(f"Plotting: Velocity Scatter Comparison (z={z1:.3f}, z={z2:.3f})")
@@ -1714,108 +1823,47 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
         rmse = np.sqrt(np.mean((y_p - y_t)**2))
         return float(r), float(rmse)
     
-    def load_and_process(z):
-        (den, xhi, vx, vy, vz, vx_rec, vy_rec, vz_rec,
-         vx_recx, vy_recx, vz_recx, _, _, _, _, _) = reconstruct_velocities(z)
-
-        # Crop to central region
-        den_c = den[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-        xhi = xhi[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-        vz = vz[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-        vz_recx = vz_recx[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-        vz_rec = vz_rec[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-
-        mean_xHI = xhi.mean()
-
-        # ─── kSZ maps: true vs reconstructed (paper-relevant: δTb-based) ──
-        # compute_ksz_maps integrates v × x_e × (1+δ) along LOS → 2D map.
-        # Paper kSZ convention (see plot_true_vs_reconstructed_ksz_maps L2956
-        # and analyze_stitched_full_ksz_vs_individual L2390): use vz_recx
-        # directly, no sign flip. The minus sign in rows 1-2's velocity
-        # scatter is a separate display convention for the "−δT_b" overlay.
-        ksz_true_2d_map = compute_ksz_maps(vz, xhi, den_c, z=z,
-                                            physical_norm=PHYSICAL_NORM)
-        ksz_rec_2d_map  = compute_ksz_maps(vz_recx, xhi, den_c, z=z,
-                                            physical_norm=PHYSICAL_NORM)
-        
-        # Exclude boundaries for 3D data (10 cells on each side along LOS)
-        boundary = 10
-        vz_crop = vz[:, :, boundary:-boundary]
-        vz_rec_crop = vz_rec[:, :, boundary:-boundary]
-        vz_recx_crop = -vz_recx[:, :, boundary:-boundary]  # Apply sign here
-        
-        # 3D data (flatten)
-        vz_3d = vz_crop.flatten()
-        vz_rec_3d = vz_rec_crop.flatten()
-        vz_recx_3d = vz_recx_crop.flatten()
-        
-        # =====================================================================
-        # METHOD 1: Standard - project raw fields, then shift mean
-        # =====================================================================
-        vz_2d_map = np.sum(vz, axis=2)
-        vz_rec_2d_map = np.sum(vz_rec, axis=2)
-        vz_recx_2d_map = np.sum(-vz_recx, axis=2)
-        
-        # Exclude boundaries from 2D maps
-        vz_2d = vz_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-        vz_rec_2d = vz_rec_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-        vz_recx_2d = vz_recx_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-        
-        # =====================================================================
-        # METHOD 2: Normalize δTb in 3D BEFORE projection
-        # Scale 3D δTb field to have same std as true velocity, then project
-        # =====================================================================
-        # Normalize 3D δTb to match true velocity scale (voxel-by-voxel)
-        std_vz = np.std(vz_crop)
-        std_recx = np.std(vz_recx_crop)
-        if std_recx > 0:
-            scale_factor = std_vz / std_recx
-            vz_recx_prenorm = vz_recx_crop * scale_factor
-        else:
-            vz_recx_prenorm = vz_recx_crop
-        
-        # Now project the pre-normalized field
-        vz_recx_prenorm_full = -vz_recx * scale_factor  # Apply to full field
-        vz_recx_prenorm_2d_map = np.sum(vz_recx_prenorm_full, axis=2)
-        vz_recx_prenorm_2d = vz_recx_prenorm_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-        
-        # kSZ scatter inputs — exclude boundary cells for consistency
-        ksz_true_2d = ksz_true_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-        ksz_rec_2d  = ksz_rec_2d_map[boundary:-boundary, boundary:-boundary].flatten()
-
-        # Clean up
-        del den, den_c, xhi, vz, vz_recx, vz_rec, ksz_true_2d_map, ksz_rec_2d_map
-        gc.collect()
-
-        return {
-            'mean_xHI': mean_xHI, 'z': z,
-            'vz_3d': vz_3d, 'vz_rec_3d': vz_rec_3d, 'vz_recx_3d': vz_recx_3d,
-            'vz_2d': vz_2d, 'vz_rec_2d': vz_rec_2d, 'vz_recx_2d': vz_recx_2d,
-            'vz_recx_prenorm_2d': vz_recx_prenorm_2d,
-            'scale_factor': scale_factor,
-            'ksz_true_2d': ksz_true_2d, 'ksz_rec_2d': ksz_rec_2d,
-        }
+    # Load data for both redshifts via the shared module-level loader.
+    data1 = _load_velocity_and_ksz_data(z1)
+    data2 = _load_velocity_and_ksz_data(z2)
     
-    # Load data for both redshifts
-    data1 = load_and_process(z1)
-    data2 = load_and_process(z2)
-    
-    # 3 rows × 2 redshifts: row 0 = 3D vel, row 1 = 2D proj vel, row 2 = kSZ (NEW)
-    fig, axes = plt.subplots(3, 2, figsize=(14, 18))
-    
+    # 2 redshifts × 3 observables: cols 0=3D vel, 1=2D proj vel, 2=kSZ
+    fig, axes = plt.subplots(2, 3, figsize=(21, 12))
+
     # More points for 3D to show density better
     sample_3d = 150000
     sample_2d = 50000
     np.random.seed(42)
-    
-    for col, data in enumerate([data1, data2]):
+
+    # ─── shared symmetric axis limits across redshifts and panels ──
+    # Symmetrise around 0 so the y=x diagonal is centred. For the 2D and kSZ
+    # columns we limit on the TRUE-field tails only — reconstructed fields
+    # have long outlier tails that would otherwise blow up the visible range.
+    # The 3D column is naturally symmetric and the reconstructed extent is
+    # comparable to the true one, so we include it there.
+    def _sym_lim(*arrays, pct=99.5):
+        flat = np.concatenate([a.ravel() for a in arrays])
+        m = float(np.nanpercentile(np.abs(flat), pct))
+        return np.array([-m, m])
+
+    # v_21 = (1+R) v has wider tails than v, so limit on the true field
+    lim_3d_global = _sym_lim(
+        data1['vz_3d'],      data2['vz_3d'],
+        data1['vz_rec_3d'],  data2['vz_rec_3d'],
+    )
+    lim_2d_global = _sym_lim(data1['vz_2d'], data2['vz_2d'])
+    # kSZ amplitude scales strongly with redshift / ⟨x_HI⟩ — per-row limits
+    # let each panel show its own dynamic range instead of squashing the
+    # high-z (small-signal) panel into the low-z (large-signal) scale.
+
+    for row, data in enumerate([data1, data2]):
         mean_xHI = data['mean_xHI']
         z = data['z']
         
         # =====================================================================
         # Top row: 3D velocity scatter
         # =====================================================================
-        ax = axes[0, col]
+        ax = axes[row, 0]
         n_3d = len(data['vz_3d'])
         idx_3d = np.random.choice(n_3d, min(sample_3d, n_3d), replace=False)
         
@@ -1835,32 +1883,35 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
         # Plot yellow/orange FIRST so blue overlaps on top
         ax.scatter(vz_recx_3d_shifted[idx_3d], data['vz_3d'][idx_3d], 
                    alpha=0.15, s=0.5, c='#FFB000', rasterized=True,
-                   label=r'$-\delta T_b$')
+                   label=r'$\delta_{21}$')
         ax.scatter(vz_rec_3d_shifted[idx_3d], data['vz_3d'][idx_3d], 
                    alpha=0.15, s=0.5, c='#0066FF', rasterized=True,
                    label=r'$\delta$')
         
-        # Set limits based on true velocity
-        lim = np.nanpercentile(data['vz_3d'], [0.5, 99.5])
+        # Set limits using the shared global range (consistent across redshifts)
+        lim = lim_3d_global
         ax.plot([lim[0], lim[1]], [lim[0], lim[1]], 'k--', linewidth=2, alpha=0.8)
         
         ax.set_xlabel(r'Reconstructed $v_z$ [km/s]', fontsize=20)
         ax.set_ylabel(r'True $v_z$ [km/s]', fontsize=20)
         ax.set_title(f'3D: z={z:.2f}, $\\langle x_{{HI}} \\rangle$={mean_xHI:.2f}', fontsize=20)
-        leg = ax.legend(fontsize=18, loc='upper left', markerscale=20, framealpha=0.95)
-        for lh in leg.legend_handles:
-            lh.set_alpha(1.0)
+        # Only show the legend once, in the lower-left panel where the
+        # scatter leaves more empty space for it.
+        if row == 1:
+            leg = ax.legend(fontsize=18, loc='upper left', markerscale=20, framealpha=0.95)
+            for lh in leg.legend_handles:
+                lh.set_alpha(1.0)
         ax.tick_params(axis='both', which='major', labelsize=18)
         ax.set_xlim(lim)
         ax.set_ylim(lim)
         ax.set_aspect('equal')
         ax.grid(True, alpha=0.3)
-        
+
         # =====================================================================
         # Bottom row: 2D projected velocity scatter
         # Compare: standard projection vs pre-normalized projection
         # =====================================================================
-        ax = axes[1, col]
+        ax = axes[row, 1]
         n_2d = len(data['vz_2d'])
         idx_2d = np.random.choice(n_2d, min(sample_2d, n_2d), replace=False)
         
@@ -1882,21 +1933,18 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
         # Plot yellow/orange FIRST so blue overlaps on top
         ax.scatter(vz_recx_prenorm_2d_shifted[idx_2d], data['vz_2d'][idx_2d], 
                    alpha=0.3, s=1, c='#FFB000', rasterized=True,
-                   label=r'$-\delta T_b$')
+                   label=r'$\delta_{21}$')
         ax.scatter(vz_rec_2d_shifted[idx_2d], data['vz_2d'][idx_2d], 
                    alpha=0.3, s=1, c='#0066FF', rasterized=True,
                    label=r'$\delta$')
         
-        # Set limits based on true velocity
-        lim_2d = np.nanpercentile(data['vz_2d'], [0.5, 99.5])
+        # Set limits using the shared global range (consistent across redshifts)
+        lim_2d = lim_2d_global
         ax.plot([lim_2d[0], lim_2d[1]], [lim_2d[0], lim_2d[1]], 'k--', linewidth=2, alpha=0.8)
         
         ax.set_xlabel(r'Reconstructed $v_z$ [km/s]', fontsize=20)
         ax.set_ylabel(r'True $v_z$ [km/s]', fontsize=20)
         ax.set_title(f'2D Projected: z={z:.2f}, $\\langle x_{{HI}} \\rangle$={mean_xHI:.2f}', fontsize=20)
-        leg = ax.legend(fontsize=18, loc='upper left', markerscale=20, framealpha=0.95)
-        for lh in leg.legend_handles:
-            lh.set_alpha(1.0)
         ax.tick_params(axis='both', which='major', labelsize=18)
         ax.set_xlim(lim_2d)
         ax.set_ylim(lim_2d)
@@ -1904,30 +1952,46 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
         ax.grid(True, alpha=0.3)
         
         # =====================================================================
-        # Row 3 (NEW, Saleem 2026-05-25): true vs reconstructed kSZ scatter
+        # Col 2: true vs reconstructed kSZ scatter
+        # Two overlays matching cols 0-1: orange = −δT_b, blue = δ.
+        # Mean-shifted (intercept only, not slope) to centre on y=x — same
+        # convention as the velocity columns.
         # =====================================================================
-        ax = axes[2, col]
-        ksz_true = data['ksz_true_2d']
-        ksz_rec  = data['ksz_rec_2d']
+        ax = axes[row, 2]
+        ksz_true     = data['ksz_true_2d']
+        ksz_dTb      = data['ksz_rec_dTb_2d']
+        ksz_delta    = data['ksz_rec_delta_2d']
         n_ksz = len(ksz_true)
         idx_ksz = np.random.choice(n_ksz, min(sample_2d, n_ksz), replace=False)
 
-        r_ksz, rmse_ksz = compute_metrics(ksz_true, ksz_rec)
+        # Mean-shift to centre each reconstruction on y=x (intercept only).
+        shift_dTb_ksz   = np.mean(ksz_true) - np.mean(ksz_dTb)
+        shift_delta_ksz = np.mean(ksz_true) - np.mean(ksz_delta)
+        ksz_dTb_shifted   = ksz_dTb + shift_dTb_ksz
+        ksz_delta_shifted = ksz_delta + shift_delta_ksz
 
-        ax.scatter(ksz_rec[idx_ksz], ksz_true[idx_ksz],
-                   alpha=0.3, s=1, c='#1F8A4A', rasterized=True,
-                   label=r'kSZ')
+        r_dTb_ksz, rmse_ksz = compute_metrics(ksz_true, ksz_dTb)
+        r_delta_ksz, _ = compute_metrics(ksz_true, ksz_delta)
 
-        # symmetric limits on true kSZ
-        lim_ksz = np.nanpercentile(ksz_true, [0.5, 99.5])
+        # Orange first so blue (δ baseline) overlays — matches vel cols.
+        ax.scatter(ksz_dTb_shifted[idx_ksz], ksz_true[idx_ksz],
+                   alpha=0.3, s=1, c='#FFB000', rasterized=True,
+                   label=r'$\delta_{21}$')
+        ax.scatter(ksz_delta_shifted[idx_ksz], ksz_true[idx_ksz],
+                   alpha=0.3, s=1, c='#0066FF', rasterized=True,
+                   label=r'$\delta$')
+
+        # Per-row symmetric limits: kSZ amplitude differs strongly between
+        # the two redshifts, so each row gets its own range.
+        lim_ksz = _sym_lim(ksz_true)
         ax.plot([lim_ksz[0], lim_ksz[1]], [lim_ksz[0], lim_ksz[1]],
                 'k--', linewidth=2, alpha=0.8)
 
         ksz_unit = "[µK]" if PHYSICAL_NORM else "[a.u.]"
         ax.set_xlabel(f'Reconstructed kSZ {ksz_unit}', fontsize=20)
         ax.set_ylabel(f'True kSZ {ksz_unit}', fontsize=20)
-        ax.set_title(f'kSZ: z={z:.2f}, $\\langle x_{{HI}} \\rangle$={mean_xHI:.2f}  '
-                     f'(r={r_ksz:+.3f})', fontsize=20)
+        ax.set_title(f'kSZ: z={z:.2f}, $\\langle x_{{HI}} \\rangle$={mean_xHI:.2f}',
+                     fontsize=20)
         ax.tick_params(axis='both', which='major', labelsize=18)
         ax.set_xlim(lim_ksz)
         ax.set_ylim(lim_ksz)
@@ -1937,7 +2001,7 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
         # Print metrics for reference
         print(f"  z={z:.2f}: 3D r(δ)={r_unfilt_3d:.3f}, r(δTb)={r_filt_3d:.3f}")
         print(f"          2D r(δ)={r_unfilt_2d:.3f}, r(δTb)={r_filt_2d:.3f}, r(δTb pre-norm)={r_prenorm_2d:.3f}")
-        print(f"          kSZ r={r_ksz:+.4f}, RMSE={rmse_ksz:.3e}")
+        print(f"          kSZ: r(δ)={r_delta_ksz:+.4f}, r(−δTb)={r_dTb_ksz:+.4f}, RMSE={rmse_ksz:.3e}")
         print(f"          3D scale factor: {data['scale_factor']:.4f}")
     
     plt.tight_layout()
@@ -1945,8 +2009,109 @@ def plot_velocity_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
     plt.savefig(outfile, dpi=300, bbox_inches='tight')
     plt.close()
     print(f"  Saved: {outfile}")
-    
+
     # Clean up
+    del data1, data2
+    gc.collect()
+
+
+def plot_ksz_scatter_comparison(z1, z2, output_dir=OUTPUT_DIR):
+    """1 row × 2 redshifts of true vs reconstructed kSZ, two reconstructions overlaid.
+
+    Each panel scatter-plots true kSZ (y) against reconstructed kSZ (x), with
+    two overlays matching Figure 2's velocity legend:
+        blue   = kSZ from δ-based velocity reconstruction (vz_rec)
+        yellow = kSZ from −δT_b velocity reconstruction   (−vz_recx)
+    The y=x dashed line is the perfect-reconstruction reference. The two
+    overlays show whether the δ-baseline (theoretical best-case) and the
+    paper's observable Δ_21 reconstruction land on the same side of y=x.
+    """
+    print("\n" + "=" * 80)
+    print(f"Plotting: kSZ Scatter Comparison (z={z1:.3f}, z={z2:.3f})")
+    print("=" * 80)
+
+    def compute_metrics(y_true, y_pred):
+        mask = np.isfinite(y_true) & np.isfinite(y_pred)
+        if not np.any(mask):
+            return np.nan, np.nan
+        y_t, y_p = y_true[mask], y_pred[mask]
+        r = np.corrcoef(y_t, y_p)[0, 1] if len(y_t) > 1 else np.nan
+        rmse = np.sqrt(np.mean((y_p - y_t) ** 2))
+        return float(r), float(rmse)
+
+    data1 = _load_velocity_and_ksz_data(z1)
+    data2 = _load_velocity_and_ksz_data(z2)
+
+    # Shared kSZ axis range across both panels — consistent x-axis numbers.
+    ksz_all = np.concatenate([data1['ksz_true_2d'], data2['ksz_true_2d']])
+    lim_ksz_global = np.nanpercentile(ksz_all, [0.5, 99.5])
+    del ksz_all
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 7))
+    sample_2d = 50000
+    np.random.seed(42)
+
+    ksz_unit = "[µK]" if PHYSICAL_NORM else "[a.u.]"
+
+    for col, data in enumerate([data1, data2]):
+        z = data['z']
+        mean_xHI = data['mean_xHI']
+        ax = axes[col]
+
+        ksz_true     = data['ksz_true_2d']
+        ksz_dTb_rec  = data['ksz_rec_dTb_2d']     # yellow: −δT_b based
+        ksz_delta_rec = data['ksz_rec_delta_2d']  # blue:   δ-based
+
+        n_pts = len(ksz_true)
+        idx = np.random.choice(n_pts, min(sample_2d, n_pts), replace=False)
+
+        r_dTb, _ = compute_metrics(ksz_true, ksz_dTb_rec)
+        r_delta, _ = compute_metrics(ksz_true, ksz_delta_rec)
+
+        # Mean-shift each reconstruction to centre on y=x (intercept only,
+        # NOT slope) — same convention as Figure 2's velocity rows.
+        shift_dTb = np.mean(ksz_true) - np.mean(ksz_dTb_rec)
+        shift_delta = np.mean(ksz_true) - np.mean(ksz_delta_rec)
+        ksz_dTb_shifted = ksz_dTb_rec + shift_dTb
+        ksz_delta_shifted = ksz_delta_rec + shift_delta
+
+        # Plot yellow first so blue overlays on top (matches Figure 2 convention).
+        ax.scatter(ksz_dTb_shifted[idx], ksz_true[idx],
+                   alpha=0.3, s=1, c='#FFB000', rasterized=True,
+                   label=r'$-\delta T_b$')
+        ax.scatter(ksz_delta_shifted[idx], ksz_true[idx],
+                   alpha=0.3, s=1, c='#0066FF', rasterized=True,
+                   label=r'$\delta$')
+
+        ax.plot([lim_ksz_global[0], lim_ksz_global[1]],
+                [lim_ksz_global[0], lim_ksz_global[1]],
+                'k--', linewidth=2, alpha=0.8, label=r'$y = x$')
+
+        ax.set_xlabel(f'Reconstructed kSZ {ksz_unit}', fontsize=20)
+        ax.set_ylabel(f'True kSZ {ksz_unit}', fontsize=20)
+        ax.set_title(f'kSZ: z={z:.2f}, $\\langle x_{{HI}} \\rangle$={mean_xHI:.2f}',
+                     fontsize=20)
+        ax.tick_params(axis='both', which='major', labelsize=18)
+        ax.set_xlim(lim_ksz_global)
+        ax.set_ylim(lim_ksz_global)
+        ax.set_aspect('equal')
+        ax.grid(True, alpha=0.3)
+
+        # Legend on first panel only — matches Figure 2 convention.
+        if col == 0:
+            leg = ax.legend(fontsize=18, loc='upper left',
+                            markerscale=20, framealpha=0.95)
+            for lh in leg.legend_handles:
+                lh.set_alpha(1.0)
+
+        print(f"  z={z:.2f}: r(δ kSZ)={r_delta:+.4f}, r(−δTb kSZ)={r_dTb:+.4f}")
+
+    plt.tight_layout()
+    outfile = os.path.join(output_dir, 'ksz_scatter_2methods.png')
+    plt.savefig(outfile, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"  Saved: {outfile}")
+
     del data1, data2
     gc.collect()
 
@@ -2062,6 +2227,71 @@ def plot_ksz_correlation_vs_neutral_fraction(all_results, smooth_sigma=SMOOTH_SI
                 dpi=300, bbox_inches='tight')
     plt.close()
     print(f"  Saved: {output_dir}ksz_correlation_vs_neutral_fraction.png")
+
+
+def plot_ksz_correlation_ell3000(all_results, ell_target=3000, output_dir=OUTPUT_DIR,
+                                 fullmap=None):
+    """Fig. 5: r(ℓ) between the reconstructed and true kSZ map of the same
+    redshift, and the power of the true map, both at ℓ = ell_target, against
+    ⟨x_HI⟩. Each redshift uses its own χ(z) for ℓ = k χ (k_to_ell).
+
+    fullmap = (xHI, r_ell) adds the correlation of each redshift's light-cone
+    slab reconstruction with the full light-cone kSZ map to the left panel.
+    """
+    print("\n" + "=" * 80)
+    print(f"Plotting: kSZ correlation and power at ell={ell_target}")
+    print("=" * 80)
+
+    xhi = np.array([r['mean_xHI'] for r in all_results])
+    zs = np.array([r['z'] for r in all_results])
+    r_ell = np.array([np.interp(ell_target, r['ell_values'], r['r_k'])
+                      for r in all_results])
+    P_ell = np.array([np.interp(ell_target, r['ell_values'], r['P_ksz'])
+                      for r in all_results])
+    P_norm = P_ell / np.nanmax(P_ell)
+    order = np.argsort(xhi)
+
+    fig, axes = plt.subplots(1, 2, figsize=(18, 6))
+    for ax, y, label in [(axes[0], r_ell, rf'$r(\ell = {ell_target})$'),
+                         (axes[1], P_norm, r'$P\,/\,P_{\rm max}$')]:
+        ax.plot(xhi[order], y[order], '--', color='gray', lw=2.5, alpha=0.7, zorder=1)
+        sc = ax.scatter(xhi, y, c=zs, cmap='viridis', s=80, zorder=5)
+        cbar = plt.colorbar(sc, ax=ax)
+        cbar.set_label('Redshift z', fontsize=20)
+        cbar.ax.tick_params(labelsize=18)
+        ax.set_xlabel(r'Neutral Fraction $\langle x_{HI} \rangle$', fontsize=22)
+        ax.set_ylabel(label, fontsize=22)
+        ax.tick_params(axis='both', which='major', labelsize=20)
+        ax.grid(True, alpha=0.3)
+    axes[0].axhline(0, color='gray', lw=1)
+    axes[0].set_ylim(-1.02, 1.02)
+    if fullmap is not None:
+        fx, fr = np.asarray(fullmap[0]), np.asarray(fullmap[1])
+        fo = np.argsort(fx)
+        axes[0].plot(fx[fo], fr[fo], ':', color='#D62728', lw=2, alpha=0.8, zorder=2)
+        axes[0].scatter(fx, fr, marker='^', color='#D62728', s=70, zorder=6,
+                        label='full light-cone map')
+        axes[0].scatter([], [], color='gray', s=80, label='same redshift')
+        axes[0].legend(fontsize=16, loc='upper left', framealpha=0.95)
+
+    plt.tight_layout()
+    for ext in ('png', 'pdf'):
+        outfile = os.path.join(output_dir, f'correlation_vs_xhi_real_and_fourier.{ext}')
+        plt.savefig(outfile, dpi=300, bbox_inches='tight')
+        print(f"  Saved: {outfile}")
+    plt.close()
+
+    i_cross = np.where(np.diff(np.sign(r_ell[order])) != 0)[0]
+    crossings = [float(np.interp(0.0, [r_ell[order][i], r_ell[order][i + 1]],
+                                 [xhi[order][i], xhi[order][i + 1]])) for i in i_cross]
+    summary = {
+        'zero_crossings_xHI': crossings,
+        'r_min': float(np.nanmin(r_ell)),
+        'xHI_at_r_min': float(xhi[np.nanargmin(r_ell)]),
+        'xHI_at_P_max': float(xhi[np.nanargmax(P_ell)]),
+    }
+    print(f"  {summary}")
+    return r_ell, P_norm, summary
 
 def plot_R_kz_vs_k(R_results, output_dir=OUTPUT_DIR):
     """
@@ -2235,10 +2465,10 @@ def analyze_stitched_full_ksz_vs_individual(redshifts_stitch=None, n_stitch=51,
     ----------
     lightcone_slab : bool
         If True, use the thin-slab lightcone approximation.
-        If False (default, as of 2026-05-22), each coeval box is treated as a
+        If False (default), each coeval box is treated as a
         full coeval cube — no lightcone slabbing.
 
-        PROBLEM WITH NAIVE STACKING
+        Coeval stacking
         ---------------------------
         Naively summing the full kSZ map from each coeval box integrates
         through the entire box depth (L_box) at every redshift.  Stacking
@@ -2248,7 +2478,7 @@ def analyze_stitched_full_ksz_vs_individual(redshifts_stitch=None, n_stitch=51,
         ~2.5 Gpc — an over-count by a factor ~15, producing inflated
         amplitudes of ±300 µK.
 
-        THIN-SLAB LIGHTCONE APPROXIMATION
+        Thin-slab light cone
         ----------------------------------
         In a real lightcone, each redshift z_i contributes a slab of
         comoving thickness
@@ -2733,6 +2963,158 @@ def plot_cross_correlator_evolution_jk(cross_corr_results, output_dir=OUTPUT_DIR
     plt.close()
 
 
+def plot_xhi_delta_anticorrelation(z=7.059, n=600, output_dir=OUTPUT_DIR,
+                                   zoom_size=150, zoom_center=None,
+                                   slice_index=None):
+    """Visualise the inside-out reionisation anti-correlation between
+    density δ and neutral fraction x_HI at a fixed redshift.
+
+    Overdense regions ionise first → low x_HI; underdense regions stay
+    neutral → high x_HI. The figure shows a zoomed slice of each field
+    plus a voxel-wise hexbin of x_HI vs δ with the Pearson r.
+
+    Parameters
+    ----------
+    zoom_size : int
+        Side length (in cells) of the zoom window on the maps. Set None
+        to disable zoom and show the full central crop.
+    zoom_center : (int, int) or None
+        (row, col) centre of the zoom window in the central-crop frame.
+        If None, auto-pick the region with the largest x_HI dynamic range
+        (a big ionised bubble next to neutral gas — visually compelling).
+    slice_index : int or None
+        LOS slice index. Defaults to mid-box.
+    """
+    print("\n" + "=" * 80)
+    print(f"Plotting: x_HI vs δ anti-correlation at z = {z:.3f} (zoom={zoom_size})")
+    print("=" * 80)
+
+    zstr = f"{z:.3f}"
+    filenameDen = f"{DATA_DIR}{zstr}n_all.dat"
+    filenameXhi = (f"{DATA_DIR}{zstr}zeta0.389fesc0.389_Mmin0.120E+10"
+                   f"_MminX0.120E+10_fx0.100E+03_sed3_al1.200xhi.bin")
+
+    den = read_den(filenameDen, n, n, n).astype(np.float32)
+    xhi = read_xhi(filenameXhi, n, n, n).astype(np.float32)
+
+    mean_den = den.mean(dtype=np.float64).astype(np.float32)
+    delta = den / mean_den - 1.0  # density contrast
+    mean_xhi = float(xhi.mean())
+
+    # LOS slice for the maps (default = mid-box)
+    mid = n // 2 if slice_index is None else int(slice_index)
+    delta_slice_full = delta[CENTRAL_CROP, CENTRAL_CROP, mid]
+    xhi_slice_full   = xhi[CENTRAL_CROP, CENTRAL_CROP, mid]
+
+    # ── pick a zoom window ───────────────────────────────────────────
+    if zoom_size is None:
+        delta_slice = delta_slice_full
+        xhi_slice   = xhi_slice_full
+        zoom_extent_str = "full central crop"
+    else:
+        H, W = xhi_slice_full.shape
+        if zoom_center is None:
+            # Auto: slide a window and pick the one with the largest
+            # std(x_HI) — that's the region with the strongest contrast
+            # between ionised bubbles and neutral gas.
+            step = max(1, zoom_size // 4)
+            best_std = -np.inf
+            best_rc = (H // 2 - zoom_size // 2, W // 2 - zoom_size // 2)
+            for r0 in range(0, H - zoom_size + 1, step):
+                for c0 in range(0, W - zoom_size + 1, step):
+                    s = xhi_slice_full[r0:r0 + zoom_size, c0:c0 + zoom_size].std()
+                    if s > best_std:
+                        best_std = s
+                        best_rc = (r0, c0)
+            r0, c0 = best_rc
+        else:
+            cr, cc = zoom_center
+            r0 = int(np.clip(cr - zoom_size // 2, 0, H - zoom_size))
+            c0 = int(np.clip(cc - zoom_size // 2, 0, W - zoom_size))
+        delta_slice = delta_slice_full[r0:r0 + zoom_size, c0:c0 + zoom_size]
+        xhi_slice   = xhi_slice_full  [r0:r0 + zoom_size, c0:c0 + zoom_size]
+        # Physical size of the zoom window for the title
+        cell_mpch = BOX_MPC_OVER_H / n
+        side_mpch = zoom_size * cell_mpch
+        zoom_extent_str = f"{side_mpch:.0f} Mpc/h on a side (centre = {r0+zoom_size//2}, {c0+zoom_size//2})"
+        print(f"  Zoom window: {zoom_extent_str}")
+
+    # Voxel-wise scatter — subsample for plotting
+    rng = np.random.default_rng(42)
+    delta_flat = delta[CENTRAL_CROP, CENTRAL_CROP, CENTRAL_CROP].ravel()
+    xhi_flat   = xhi[CENTRAL_CROP, CENTRAL_CROP, CENTRAL_CROP].ravel()
+    r_pearson = float(np.corrcoef(delta_flat, xhi_flat)[0, 1])
+    n_sample = min(300_000, delta_flat.size)
+    idx = rng.choice(delta_flat.size, n_sample, replace=False)
+
+    # Symmetric δ colour scale around 0
+    dmax = float(np.nanpercentile(np.abs(delta_slice), 99.0))
+
+    fig, axes = plt.subplots(1, 3, figsize=(20, 6))
+
+    # Use Mpc/h extent on the map axes (zoom_size cells → side_mpch)
+    extent = None
+    if zoom_size is not None:
+        extent = [0, side_mpch, 0, side_mpch]
+
+    # δ slice
+    ax = axes[0]
+    im = ax.imshow(delta_slice, origin='lower', cmap='RdBu_r',
+                   vmin=-dmax, vmax=dmax, extent=extent)
+    title_extra = f"  ({side_mpch:.0f} Mpc/h zoom)" if zoom_size is not None else ""
+    ax.set_title(f'$\\delta$ (density contrast)  z={z:.2f}{title_extra}', fontsize=18)
+    if extent is not None:
+        ax.set_xlabel('Mpc/h', fontsize=14); ax.set_ylabel('Mpc/h', fontsize=14)
+        ax.tick_params(axis='both', labelsize=12)
+    else:
+        ax.set_xticks([]); ax.set_yticks([])
+    cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label(r'$\delta$', fontsize=16)
+    cbar.ax.tick_params(labelsize=12)
+
+    # x_HI slice
+    ax = axes[1]
+    im = ax.imshow(xhi_slice, origin='lower', cmap='magma',
+                   vmin=0, vmax=1, extent=extent)
+    ax.set_title(f'$x_{{HI}}$  $\\langle x_{{HI}}\\rangle$={mean_xhi:.2f}',
+                 fontsize=18)
+    if extent is not None:
+        ax.set_xlabel('Mpc/h', fontsize=14); ax.set_ylabel('Mpc/h', fontsize=14)
+        ax.tick_params(axis='both', labelsize=12)
+    else:
+        ax.set_xticks([]); ax.set_yticks([])
+    cbar = plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label(r'$x_{HI}$', fontsize=16)
+    cbar.ax.tick_params(labelsize=12)
+
+    # δ vs x_HI hexbin
+    ax = axes[2]
+    hb = ax.hexbin(delta_flat[idx], xhi_flat[idx],
+                   gridsize=80, cmap='inferno', mincnt=1, bins='log')
+    ax.set_xlabel(r'$\delta$', fontsize=18)
+    ax.set_ylabel(r'$x_{HI}$', fontsize=18)
+    ax.set_title(f'Voxel-wise: $r$ = {r_pearson:+.3f}', fontsize=18)
+    ax.tick_params(axis='both', which='major', labelsize=14)
+    ax.set_xlim(np.nanpercentile(delta_flat, [0.5, 99.5]))
+    ax.set_ylim(-0.02, 1.02)
+    ax.grid(True, alpha=0.3)
+    cbar = plt.colorbar(hb, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label('log N', fontsize=14)
+    cbar.ax.tick_params(labelsize=12)
+
+    print(f"  z={z:.3f}, <x_HI>={mean_xhi:.3f}, Pearson r(δ, x_HI) = {r_pearson:+.4f}")
+
+    plt.tight_layout()
+    suffix = f"_zoom{zoom_size}" if zoom_size is not None else ""
+    outfile = os.path.join(output_dir, f'xhi_delta_anticorrelation_z{z:.2f}{suffix}.png')
+    plt.savefig(outfile, dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"  Saved: {outfile}")
+
+    del den, xhi, delta, delta_flat, xhi_flat
+    gc.collect()
+
+
 def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     """Plot x_HI and δTb maps at the midpoint (~50%) of reionization.
 
@@ -2787,12 +3169,9 @@ def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     mean_den = den.mean(dtype=np.float64).astype(np.float32)
     delta = den / mean_den  # 1 + δ
 
-    # Velocity gradient term: H / (dv_r/dr + H)
-    dz_cell = BOX_MPC_OVER_H / n / LITTLEH  # Mpc per cell
-    dvdz = np.gradient(vz_field, dz_cell, axis=2).astype(np.float32)
-    H0 = 100.0 * LITTLEH
-    Hz = H0 * np.sqrt(0.27 * (1 + best_z)**3 + 0.73)
-    velocity_factor = (Hz / (dvdz + Hz)).astype(np.float32)
+    # Redshift-space term, as in the analysis (INCLUDE_RSD)
+    velocity_factor = (rsd_factor(vz_field, best_z, n) if INCLUDE_RSD
+                       else np.ones_like(vz_field))
 
     # δTb ∝ x_HI × (1+δ) × H/(dv_r/dr + H)
     dTb = xhi * delta * velocity_factor
@@ -2809,21 +3188,21 @@ def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     im = ax.imshow(xhi_slice, origin='lower', cmap='viridis')
     ax.set_title(f'$x_{{HI}}$  (z = {best_z:.2f}, '
                  f'$\\langle x_{{HI}} \\rangle$ = {best_xhi_mean:.2f})',
-                 fontsize=16)
+                 fontsize=24)
     ax.set_xticks([])
     ax.set_yticks([])
     cbar = plt.colorbar(im, ax=ax)
-    cbar.ax.tick_params(labelsize=18)
+    cbar.ax.tick_params(labelsize=22)
 
     ax = axes[1]
     im = ax.imshow(dTb_slice, origin='lower', cmap='RdBu_r')
     ax.set_title(f'$\\delta T_b$  (z = {best_z:.2f}, '
                  f'$\\langle x_{{HI}} \\rangle$ = {best_xhi_mean:.2f})',
-                 fontsize=16)
+                 fontsize=24)
     ax.set_xticks([])
     ax.set_yticks([])
     cbar = plt.colorbar(im, ax=ax)
-    cbar.ax.tick_params(labelsize=18)
+    cbar.ax.tick_params(labelsize=22)
 
     plt.tight_layout()
     outfile = os.path.join(output_dir, 'xhi_dTb_midpoint_reionization.png')
@@ -2831,7 +3210,7 @@ def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     plt.close()
     print(f"  Saved: {outfile}")
 
-    del den, xhi, vx, vy, vz_field, delta, dvdz, velocity_factor, dTb
+    del den, xhi, vx, vy, vz_field, delta, velocity_factor, dTb
     gc.collect()
 
 
@@ -2888,9 +3267,8 @@ def plot_mean_brightness_temp_vs_redshift(n=600, output_dir=OUTPUT_DIR):
         one_plus_delta = den / mean_den  # 1 + δ
 
         # Velocity gradient term
-        dvdz = np.gradient(vz_field, dz_cell_comoving, axis=2).astype(np.float32)
-        Hz = H0 * np.sqrt(Omega_m * (1 + z)**3 + Omega_L)
-        vel_factor = (Hz / (dvdz + Hz)).astype(np.float32)
+        vel_factor = (rsd_factor(vz_field, z, n) if INCLUDE_RSD
+                      else np.ones_like(vz_field))
 
         # Full δTb field [mK]
         z_factor = np.sqrt((1.0 + z) / 10.0)
@@ -2901,7 +3279,7 @@ def plot_mean_brightness_temp_vs_redshift(n=600, output_dir=OUTPUT_DIR):
         mean_Tb_out.append(mean_Tb)
         print(f"  z = {z:7.3f}  <x_HI> = {xhi.mean():.4f}  <δTb> = {mean_Tb:.3f} mK")
 
-        del den, xhi, vx, vy, vz_field, one_plus_delta, dvdz, vel_factor, dTb
+        del den, xhi, vx, vy, vz_field, one_plus_delta, vel_factor, dTb
         gc.collect()
 
     redshifts_out = np.array(redshifts_out)
@@ -2945,7 +3323,7 @@ def plot_true_vs_reconstructed_ksz_maps(z_high=12.048, z_low=6.905,
     panels = []
 
     for z in redshifts:
-        (den, xhi, _, _, vz, _, _, _, _, _, vz_recx, *_) = reconstruct_velocities(z)
+        (den, xhi, _, _, vz, _, _, _, _, _, _, _, _, _, vz_recx, _) = reconstruct_velocities(z)  # v_21
         den_c = den[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
         xhi_c = xhi[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
         vz_c = vz[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
@@ -3292,8 +3670,7 @@ def comoving_distance(z, H0=70, Om=0.27):
     """Comoving distance to redshift z, in **Mpc/h** (h-unit convention).
 
     Delegates to ksz_core.cosmology.chi_mpch. Use Mpc/h so that pairing with
-    k in h/Mpc gives dimensionally-correct ℓ = k · χ. The old local body
-    here returned Mpc and silently dropped an h factor at every call site.
+    k in h/Mpc gives dimensionally-correct ℓ = k · χ.
     """
     if H0 == 70 and Om == 0.27:
         c = _PAPER_COSMO
@@ -3941,7 +4318,7 @@ def run_21cm_normalization_study(redshifts, output_dir=OUTPUT_DIR):
     (B) Mean-normalized - dimensionless, theoretically clean but NOT observable
     (C) Fixed-scale (10 mK) - dimensionless, observable-motivated
     
-    KEY INSIGHT: All three methods should give IDENTICAL correlation coefficients
+    Note: all three methods should give identical correlation coefficients
     because they differ only by a constant factor. The amplitude (slope) will differ.
     Correlation coefficient is the robust metric for comparing reconstruction quality.
     
@@ -4054,14 +4431,16 @@ def analyze_single_redshift(z, n=600):
     print(f"{'='*80}")
     
     # Load and reconstruct
-    (den, xhi, vx, vy, vz, vx_rec, vy_rec, vz_rec, 
-     vx_recx, vy_recx, vz_recx, _, _, _, _, _) = reconstruct_velocities(z, n=n)
+    # v_21: continuity relation applied to δ_21 = δT_b/<δT_b> − 1 (paper Eq. 15)
+    (den, xhi, vx, vy, vz, vx_rec, vy_rec, vz_rec,
+     vx_recx, vy_recx, vz_recx, _, _, _, vz_21, _) = reconstruct_velocities(z, n=n)
+    del vx, vy, vx_rec, vy_rec, vx_recx, vy_recx, vz_recx
     
     # Apply central crop in all 3 directions to avoid boundary effects
     den = den[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
     xhi = xhi[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
     vz = vz[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
-    vz_recx = vz_recx[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
+    vz_21 = vz_21[CENTRAL_CROP, CENTRAL_CROP, LOS_CROP]
     
     mean_xHI = xhi.mean()
     print(f"  Mean xHI: {mean_xHI:.4f}")
@@ -4075,12 +4454,12 @@ def analyze_single_redshift(z, n=600):
     smooth_sigma_pixels = SMOOTH_SIGMA / dx
     
     # 3D velocity correlations
-    r_3d = pearson_r(vz, -vz_recx)
+    r_3d = pearson_r(vz, vz_21)
     print(f"  3D velocity correlation: {r_3d:.4f}")
 
     # 2D map correlations (LOS already cropped in 3D fields)
     vz_map = np.sum(vz, axis=2)
-    vz_rec_map = np.sum(-vz_recx, axis=2)
+    vz_rec_map = np.sum(vz_21, axis=2)
     r_2d = pearson_r(vz_map, vz_rec_map)
     print(f"  2D map correlation: {r_2d:.4f}")
 
@@ -4092,17 +4471,17 @@ def analyze_single_redshift(z, n=600):
     # Fourier velocity correlation (3D fields)
     box_size_crop = dx * n_crop  # Box size for cropped region in Mpc/h
     k_values_vel_3d, r_k_vel_3d = compute_fourier_correlation_coefficient_3d(
-        vz, -vz_recx, boxlength=box_size_crop
+        vz, vz_21, boxlength=box_size_crop
     )
     print(f"  3D Fourier r(k=0.1): {np.interp(0.1, k_values_vel_3d, r_k_vel_3d):.4f}")
     print(f"  2D Fourier r(k=0.1): {np.interp(0.1, k_values_vel_2d, r_k_vel_2d):.4f}")
 
     # ---- Spatial jackknife on velocity correlations ---------------------
     # 3D: 2×2×2 = 8 octants; 2D map: 2×2 = 4 transverse tiles.
-    _, r_3d_jk_sigma, _ = jackknife_pearson_r(vz, -vz_recx, n_per_side=2)
+    _, r_3d_jk_sigma, _ = jackknife_pearson_r(vz, vz_21, n_per_side=2)
     _, r_2d_jk_sigma, _ = jackknife_pearson_r(vz_map, vz_rec_map, n_per_side=2)
     _, _, r_k_vel_3d_jk_sigma = jackknife_r_k_3d(
-        vz, -vz_recx, boxlength=box_size_crop,
+        vz, vz_21, boxlength=box_size_crop,
         n_per_side=2, k_grid=k_values_vel_3d
     )
     _, _, r_k_vel_2d_jk_sigma = jackknife_r_k_2d(
@@ -4113,16 +4492,16 @@ def analyze_single_redshift(z, n=600):
     
     # kSZ maps - unsmoothed
     ksz_map = compute_ksz_maps(vz, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
-    ksz_map_rec = compute_ksz_maps(-vz_recx, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
+    ksz_map_rec = compute_ksz_maps(vz_21, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
     r_ksz_unsmooth = pearson_r(ksz_map, ksz_map_rec)
     units = "µK" if PHYSICAL_NORM else "arb. units"
     print(f"  kSZ correlation (unsmoothed): {r_ksz_unsmooth:.4f} [{units}]")
     
     # kSZ maps - smoothed
     vz_smooth = gaussian_filter(vz, sigma=smooth_sigma_pixels)
-    vz_recx_smooth = gaussian_filter(-vz_recx, sigma=smooth_sigma_pixels)
+    vz_21_smooth = gaussian_filter(vz_21, sigma=smooth_sigma_pixels)
     ksz_map_smooth = compute_ksz_maps(vz_smooth, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
-    ksz_map_rec_smooth = compute_ksz_maps(vz_recx_smooth, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
+    ksz_map_rec_smooth = compute_ksz_maps(vz_21_smooth, xhi, den, z=z, physical_norm=PHYSICAL_NORM)
     r_ksz_smooth = pearson_r(ksz_map_smooth, ksz_map_rec_smooth)
     print(f"  kSZ correlation (smoothed): {r_ksz_smooth:.4f} [{units}]")
     
@@ -4136,6 +4515,9 @@ def analyze_single_redshift(z, n=600):
         ksz_map_smooth, ksz_map_rec_smooth, boxlength=[Ly, Lx]
     )
     
+    # Power of the true kSZ map of this redshift (Fig. 5, right)
+    _, P_ksz = compute_power_spectrum_2d(ksz_map, boxlength=[Ly, Lx])
+
     # Convert k to ell
     ell_values = k_to_ell(k_values, z)
     ell_values_s = k_to_ell(k_values_s, z)
@@ -4155,6 +4537,7 @@ def analyze_single_redshift(z, n=600):
         'r_k_s': r_k_s,
         'ell_values': ell_values,
         'ell_values_s': ell_values_s,
+        'P_ksz': P_ksz,
         'k_values_vel_2d': k_values_vel_2d,
         'r_k_vel_2d': r_k_vel_2d,
         'k_values_vel_3d': k_values_vel_3d,
@@ -4164,12 +4547,111 @@ def analyze_single_redshift(z, n=600):
     }
     
     # Clean up
-    del den, xhi, vz, vz_recx
+    del den, xhi, vz, vz_21
     del ksz_map, ksz_map_rec, ksz_map_smooth, ksz_map_rec_smooth
-    del vz_smooth, vz_recx_smooth
+    del vz_smooth, vz_21_smooth
     gc.collect()
     
     return results
+
+
+# ============================================================================
+# PAPER FIGURES (Bottema et al., MNRAS)
+# ============================================================================
+
+ALL_REDSHIFTS = [
+    6.056, 6.113, 6.172, 6.231, 6.292, 6.354, 6.418, 6.483, 6.549,
+    6.617, 6.686, 6.757, 6.830, 6.905, 6.981, 7.059, 7.139, 7.221,
+    7.305, 7.391, 7.480, 7.570, 7.664, 7.760, 7.859, 7.960, 8.064,
+    8.172, 8.283, 8.397, 8.515, 8.636, 8.762, 8.892, 9.026, 9.164,
+    9.308, 9.457, 9.611, 9.771, 9.938, 10.110, 10.290, 10.478,
+    10.673, 10.877, 11.090, 11.313, 11.546, 11.791, 12.048,
+]
+PAPER_OUTPUT_DIR = os.path.join(PROJECT_ROOT, "plots_paper")
+
+
+def _stack(results, keys):
+    """Stack per-redshift entries into arrays for np.savez."""
+    return {k: np.array([r[k] for r in results]) for k in keys}
+
+
+def paper_figures(redshifts=None, output_dir=PAPER_OUTPUT_DIR, full_map_check=True):
+    """Make every GRIZZLY figure of the paper and save the derived data.
+
+    Fig. 1 xhi_dTb_midpoint_reionization, Fig. 2 velocity_scatter_3d_vs_2d_comparison,
+    Fig. 3 ksz_maps_true_vs_reconstructed, Fig. 4 velocity_correlation_combined,
+    Fig. 5 correlation_vs_xhi_real_and_fourier, Fig. B1 one_plus_R_vs_neutral_fraction.
+    The 21cmFAST model comparison (Fig. C1) was made by A. Stoica and is not
+    yet in this repository.
+
+    The derived data (paper_derived_data.npz) re-plot Figs 4, 5 and B1 without
+    the GRIZZLY snapshots. full_map_check also correlates each reconstruction
+    with the full light-cone kSZ map (thin-slab stitching), which the text quotes.
+    """
+    redshifts = ALL_REDSHIFTS if redshifts is None else redshifts
+    os.makedirs(output_dir, exist_ok=True)
+
+    plot_xhi_and_dTb_midpoint(output_dir=output_dir)                        # Fig. 1
+    plot_velocity_scatter_comparison(9.771, 6.905, output_dir=output_dir)   # Fig. 2
+    plot_true_vs_reconstructed_ksz_maps(12.048, 6.905, output_dir=output_dir)  # Fig. 3
+
+    all_results = [analyze_single_redshift(z) for z in redshifts]
+    early = max(all_results, key=lambda r: r['mean_xHI'])
+    if early['r_3d'] <= 0:
+        raise RuntimeError("v_21 anti-correlates with v before reionization: "
+                           "check the sign convention")
+    plot_velocity_correlation_combined(all_results, output_dir=output_dir)  # Fig. 4
+    cc = (analyze_stitched_full_ksz_vs_individual(lightcone_slab=True)
+          if full_map_check else None)
+    fullmap = None if cc is None else (
+        [c['mean_xhi'] for c in cc],
+        [np.interp(3000, k_to_ell(c['k_values'], c['z']), c['r_k']) for c in cc])
+    r_ell, P_norm, summary = plot_ksz_correlation_ell3000(
+        all_results, output_dir=output_dir)                                 # Fig. 5
+
+    R_results = measure_R_kz_all(redshifts)
+    plot_one_plus_R_vs_neutral_fraction(R_results, output_dir=output_dir)   # Fig. B1
+
+    data = _stack(all_results, ['z', 'mean_xHI', 'r_3d', 'r_2d', 'r_ksz_unsmooth',
+                                'k_values', 'r_k', 'P_ksz', 'ell_values',
+                                'k_values_vel_3d', 'r_k_vel_3d',
+                                'k_values_vel_2d', 'r_k_vel_2d'])
+    data.update({'r_ell3000': r_ell, 'P_ell3000_norm': P_norm})
+    data.update({f'R_{k}': v for k, v in
+                 _stack(R_results, ['z', 'mean_xHI', 'k', 'R_k']).items()})
+    for k, v in summary.items():
+        data[f'summary_{k}'] = np.array(v)
+
+    if cc is not None:
+        plot_cross_correlator_evolution_jk(cc, output_dir=output_dir)
+        data['fullmap_z'] = np.array([c['z'] for c in cc])
+        data['fullmap_mean_xHI'] = np.array(fullmap[0])
+        data['fullmap_r_real'] = np.array([c['r_cross'] for c in cc])
+        data['fullmap_r_ell3000'] = np.array(fullmap[1])
+
+    outfile = os.path.join(output_dir, 'paper_derived_data.npz')
+    np.savez(outfile, **data)
+    print(f"  Saved: {outfile}")
+    return all_results, R_results
+
+
+def replot_paper_figures_from_data(npz_path=None, output_dir=PAPER_OUTPUT_DIR,
+                                   show_fullmap=False):
+    """Re-plot Figs 4 and 5 from paper_derived_data.npz, without the snapshots.
+
+    show_fullmap adds the light-cone full-map correlation to Fig. 5 (not in the paper).
+    """
+    npz_path = npz_path or os.path.join(PAPER_OUTPUT_DIR, 'paper_derived_data.npz')
+    os.makedirs(output_dir, exist_ok=True)
+    d = np.load(npz_path)
+    keys = ['z', 'mean_xHI', 'r_3d', 'r_2d', 'k_values', 'r_k', 'P_ksz', 'ell_values',
+            'k_values_vel_3d', 'r_k_vel_3d', 'k_values_vel_2d', 'r_k_vel_2d']
+    results = [{k: d[k][i] for k in keys} for i in range(len(d['z']))]
+    plot_velocity_correlation_combined(results, output_dir=output_dir)      # Fig. 4
+    fullmap = ((d['fullmap_mean_xHI'], d['fullmap_r_ell3000'])
+               if show_fullmap and 'fullmap_r_ell3000' in d else None)
+    return plot_ksz_correlation_ell3000(results, output_dir=output_dir,
+                                        fullmap=fullmap)                    # Fig. 5
 
 def main(redshifts=None):
     """Main analysis pipeline."""
@@ -4277,9 +4759,15 @@ def main(redshifts=None):
     return all_results
 
 if __name__ == "__main__":
-    # Example usage:
-    # For 3 redshifts (default)
-    results = main()
+    # `python generate_all_plots.py paper` makes the paper figures;
+    # without an argument it runs the full exploratory pipeline.
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "paper":
+        paper_figures()
+    elif len(sys.argv) > 1 and sys.argv[1] == "replot":
+        replot_paper_figures_from_data()
+    else:
+        results = main()
     
     # For custom redshifts, uncomment and modify:
     # custom_redshifts = [6.483, 6.905, 7.570, 8.0, 8.5, ...]  # Add your 40 redshifts
