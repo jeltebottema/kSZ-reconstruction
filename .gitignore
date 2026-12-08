@@ -25,15 +25,16 @@ cache/
 
 # Plots and figures (regenerable, kept local)
 plots/
-plots_*/
 **/plots/
-**/plots_*/
+plots_*/*
+**/plots_*/*
 *.png
 *.jpg
 *.jpeg
 
-# But keep paper-figure PDFs (small, version them)
+# But keep the paper-figure PDFs and derived data (small, version them)
 !**/plots_paper/*.pdf
+!**/plots_paper/paper_derived_data.npz
 
 # Notebooks checkpoints
 .ipynb_checkpoints/

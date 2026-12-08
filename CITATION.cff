@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the paper below."
+title: "kSZ-reconstruction"
+authors:
+  - family-names: Bottema
+    given-names: Jelte
+repository-code: "https://github.com/jeltebottema/kSZ-reconstruction"
+license: MIT
+preferred-citation:
+  type: article
+  title: "Probing the Epoch of Reionization by reconstructing the velocity contribution to the patchy kSZ signal from 21-cm maps"
+  authors:
+    - family-names: Bottema
+      given-names: Jelte
+    - family-names: Zaroubi
+      given-names: Saleem
+    - family-names: Meerburg
+      given-names: P. Daniel
+    - family-names: Ma
+      given-names: Yin-Zhe
+    - family-names: Ghara
+      given-names: Raghunath
+  journal: "Monthly Notices of the Royal Astronomical Society (submitted)"
+  year: 2026

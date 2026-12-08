@@ -105,9 +105,11 @@ def k_to_ell(k: float | np.ndarray, z: float,
 #     τ = ∫ n_e σ_T dl
 # with proper-length element dl = c/[H(z)(1+z)] dz, so
 #     dτ/dz = c σ_T n_e(z) / [H(z) (1+z)].
-# Mean electron density today (full H+He ionisation):
-#     n_e,0 = Ω_b ρ_crit,0 / m_p · (1 − Y_He/2)
-# scaled to z as n_e(z) = n_e,0 (1+z)^3 · n_e_factor.
+# Mean electron density today, with hydrogen ionized and helium ionized once
+# (during and after the EoR, until He II reionization at z ≈ 3):
+#     n_e,0 = Ω_b ρ_crit,0 / m_p · (1 − 3 Y_He/4)
+# With helium ionized twice (z ≲ 3) the factor is (1 − Y_He/2); set
+# he_electrons=2. Scaled to z as n_e(z) = n_e,0 (1+z)^3 · n_e_factor.
 
 # CGS constants — kept local to this module for unit transparency.
 _SIGMA_T_CM2 = 6.6524587158e-25
@@ -119,16 +121,19 @@ _C_CMS = 2.99792458e10
 
 def compute_dtau_dz(z: float | np.ndarray, n_e_factor: float = 1.0,
                     c: Constants = Constants(),
-                    Y_He: float = 0.24) -> float | np.ndarray:
+                    Y_He: float = 0.24,
+                    he_electrons: int = 1) -> float | np.ndarray:
     """Differential Thomson optical depth dτ/dz at redshift z (dimensionless).
 
     `n_e_factor` multiplies the mean electron density — pass the ionised
     fraction here when computing patchy-reionisation contributions.
+    `he_electrons` is the number of electrons per helium atom (1 during the
+    EoR, 2 after He II reionization).
     """
     H0_cgs = c.H0 * 1e5 / _MPC_TO_CM  # s^-1
     rho_crit_0 = 3.0 * H0_cgs**2 / (8.0 * np.pi * _G_CGS)  # g/cm^3
     rho_b_0 = c.Ob0 * rho_crit_0
-    n_e_0 = rho_b_0 / _M_PROTON_G * (1.0 - Y_He / 2.0)  # cm^-3
+    n_e_0 = rho_b_0 / _M_PROTON_G * (1.0 - Y_He * (1.0 - he_electrons / 4.0))  # cm^-3
     n_e_z = n_e_0 * (1.0 + z) ** 3 * n_e_factor
     E_z = np.sqrt(c.Om0 * (1.0 + z) ** 3 + c.OL0)
     H_z_cgs = H0_cgs * E_z
