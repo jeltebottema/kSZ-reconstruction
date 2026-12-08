@@ -3173,11 +3173,8 @@ def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     velocity_factor = (rsd_factor(vz_field, best_z, n) if INCLUDE_RSD
                        else np.ones_like(vz_field))
 
-    # δT_b = T_0(z) x_HI (1+δ) [× RSD factor], paper Eq. for δT_b with T_s ≫ T_CMB
-    ombh2, omh2 = 0.044 * LITTLEH**2, 0.27 * LITTLEH**2
-    T0_mK = (27.0 * np.sqrt((1 + best_z) / 10.0) * (ombh2 / 0.023)
-             * np.sqrt(0.15 / omh2))
-    dTb = T0_mK * xhi * delta * velocity_factor
+    # δTb ∝ x_HI × (1+δ) × H/(dv_r/dr + H)
+    dTb = xhi * delta * velocity_factor
 
     # Take a central LOS slice for the 2-D maps
     mid = n // 2
@@ -3188,27 +3185,23 @@ def plot_xhi_and_dTb_midpoint(n=600, output_dir=OUTPUT_DIR):
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
     ax = axes[0]
-    im = ax.imshow(xhi_slice, origin='lower', cmap='viridis', vmin=0, vmax=1)
+    im = ax.imshow(xhi_slice, origin='lower', cmap='viridis')
     ax.set_title(f'$x_{{HI}}$  (z = {best_z:.2f}, '
                  f'$\\langle x_{{HI}} \\rangle$ = {best_xhi_mean:.2f})',
                  fontsize=24)
     ax.set_xticks([])
     ax.set_yticks([])
     cbar = plt.colorbar(im, ax=ax)
-    cbar.set_label(r'$x_{\rm HI}$', fontsize=24)
     cbar.ax.tick_params(labelsize=22)
 
     ax = axes[1]
-    # δT_b ≥ 0: sequential colour map, clipped at the 99.5th percentile
-    vmax = float(np.percentile(dTb_slice, 99.5))
-    im = ax.imshow(dTb_slice, origin='lower', cmap='inferno', vmin=0, vmax=vmax)
+    im = ax.imshow(dTb_slice, origin='lower', cmap='RdBu_r')
     ax.set_title(f'$\\delta T_b$  (z = {best_z:.2f}, '
                  f'$\\langle x_{{HI}} \\rangle$ = {best_xhi_mean:.2f})',
                  fontsize=24)
     ax.set_xticks([])
     ax.set_yticks([])
-    cbar = plt.colorbar(im, ax=ax, extend='max')
-    cbar.set_label(r'$\delta T_{\rm b}$ [mK]', fontsize=24)
+    cbar = plt.colorbar(im, ax=ax)
     cbar.ax.tick_params(labelsize=22)
 
     plt.tight_layout()
